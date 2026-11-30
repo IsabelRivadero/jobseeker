@@ -1,5 +1,6 @@
 # Entornos virtuales y cachés de Python
 venv/
+aieng-images/
 __pycache__/
 *.py[cod]
 *$py.class
@@ -11,6 +12,8 @@ __pycache__/
 *.pem
 *.key
 
-# Datos locales generados (ChromaDB, caché de cuota, CVs exportados)
+# Datos locales generados, caché y CVs exportados
 data/
 outputs/
+exampleco_*_2026*.json
+exampleco_*_2026*.md

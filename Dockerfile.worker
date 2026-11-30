@@ -5,7 +5,19 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Crear directorios de persistencia para datos y salidas (volumen en docker-compose)
+RUN mkdir -p /app/data /app/outputs
+
+# Copiar todos los módulos necesarios del proyecto (no tests ni venv)
 COPY candidate_profile.py .
+COPY master_cv.py .
+COPY schemas.py .
+COPY vector_store.py .
+COPY quota_cache.py .
+COPY cv_agent.py .
+COPY llm_client.py .
+COPY exporter.py .
+COPY observability.py .
 COPY worker_agent.py .
 
 CMD ["python", "worker_agent.py"]

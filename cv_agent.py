@@ -35,6 +35,11 @@ from quota_cache import QuotaCache
 from schemas import ExperienceSectionItem, JobPosting, TailoredCV
 from vector_store import MasterCVDatabase
 
+try:
+    from observability import tracer as _obs_tracer
+except Exception:  # pragma: no cover - observabilidad opcional, nunca rompe el flujo
+    _obs_tracer = None  # type: ignore
+
 
 logger = logging.getLogger("jobseeker.cv_agent")
 
@@ -390,6 +395,23 @@ class CVAgent:
                 export_tailored_cv(tailored, job)
             except Exception as exc:  # no exportar nunca debe bloquear el flujo
                 logger.warning("No se pudo exportar el CV a disco: %s", exc)
+
+        # 5. Trazabilidad opcional con Langfuse (nunca bloqueante).
+        if _obs_tracer and _obs_tracer.enabled:
+            try:
+                mode = "DRY_RUN" if self.dry_run else "LIVE"
+                _obs_tracer.trace_cv_generation(
+                    job_hash=job_hash,
+                    job_title=job.title,
+                    job_company=job.company,
+                    dry_run=self.dry_run,
+                    referenced_block_ids=list(tailored.referenced_block_ids),
+                    detected_gaps=list(tailored.detected_gaps),
+                    mode=mode,
+                )
+                _obs_tracer.flush()
+            except Exception:
+                pass
 
         return tailored
 
