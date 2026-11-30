@@ -1,0 +1,16 @@
+# Entornos virtuales y cachés de Python
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+
+# Variables de entorno y secretos
+.env
+*.pem
+*.key
+
+# Datos locales generados (ChromaDB, caché de cuota, CVs exportados)
+data/
+outputs/
