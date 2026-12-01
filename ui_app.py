@@ -13,13 +13,13 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import streamlit as st
 
 from schemas import JobPosting, TailoredCV
+from ui_helpers import parse_requirements
 from master_cv import MASTER_CV
 from vector_store import MasterCVDatabase, _KeywordStubEmbeddingFunction
 from quota_cache import QuotaCache, DEFAULT_STATE_FILE
@@ -87,13 +87,6 @@ _init_session_state()
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
-def _parse_requirements(raw: str) -> List[str]:
-    if not raw:
-        return []
-    parts = re.split(r"[,\n\r]+", raw)
-    return [p.strip() for p in parts if p.strip()]
-
-
 def _get_db(use_stub: bool) -> MasterCVDatabase:
     """Obtiene (o crea) la instancia de MasterCVDatabase en sesión."""
     if st.session_state["db"] is None or st.session_state.get("_db_use_stub") != use_stub:
@@ -254,7 +247,7 @@ def _render_vacancy_form() -> Optional[JobPosting]:
         title=title.strip(),
         company=company.strip(),
         url=url.strip() or None,
-        requirements=_parse_requirements(requirements_raw),
+        requirements=parse_requirements(requirements_raw),
         description=description.strip() or None,
     )
 
