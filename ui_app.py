@@ -178,7 +178,7 @@ def _render_sidebar() -> None:
 
     col_reindex, col_check = st.sidebar.columns(2)
     with col_reindex:
-        if st.button("Reindexar MASTER_CV", use_container_width=True, key="btn_reindex"):
+        if st.button("Reindexar CV", use_container_width=True, key="btn_reindex"):
             try:
                 db = _get_db(use_stub)
                 n = db.reindex_master_cv(MASTER_CV, clear_existing=True)
@@ -395,19 +395,23 @@ def _render_results() -> None:
             st.markdown("#### Skills verificadas en MASTER_CV")
             if role_skills:
                 for rs in role_skills:
-                    match_badge = "✅ Match" if rs["matched_in_job"] else "➖ No match en puesto"
+                    match_badge = "✅ Match" if rs.get("matched_in_job") else "➖ No match en puesto"
                     cat_label = {
                         "technical_ai": "Technical & AI",
                         "domain_risk": "Domain & Risk",
                         "tools_cloud": "Tools & Cloud",
                         "language": "Languages",
                     }.get(rs["category"], rs["category"])
+                    reason = rs.get("match_reason")
+                    reason_txt = f" ({reason})" if reason and reason not in ("direct",) else ""
+                    score = rs.get("similarity_score")
+                    score_txt = f" — similitud {score:.2f}" if isinstance(score, (int, float)) else ""
                     with st.expander(
-                        f"{rs['skill']} — {cat_label} — {match_badge}",
+                        f"{rs['skill']} — {cat_label} — {match_badge}{reason_txt}",
                         expanded=False,
                     ):
                         st.write(f"**Categoría:** {cat_label}")
-                        st.write(f"**Match en puesto:** {'Sí' if rs['matched_in_job'] else 'No'}")
+                        st.write(f"**Match en puesto:** {'Sí' if rs.get('matched_in_job') else 'No'}{reason_txt}{score_txt}")
                         st.write(
                             f"**Bloques de origen (MASTER_CV):** {', '.join(rs['source_block_ids']) if rs['source_block_ids'] else 'ninguno'}"
                         )

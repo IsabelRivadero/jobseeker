@@ -5,30 +5,379 @@ Renderizador de CV compatible con ATS (Paso 6A).
 Dado un TailoredCV, un JobPosting y MASTER_CV, este módulo:
 
 1. Extrae skills relevantes para el puesto respaldadas únicamente en MASTER_CV
-   (sin inventar skills), con metadatas: matched_in_job, source_block_ids, category.
+   (sin inventar skills), con metadatas: matched_in_job, source_block_ids, category,
+   match_reason y similarity_score (opcionales, no disruptivos).
 2. Renderiza el CV en formato ATS-friendly (una sola columna, secciones estándar,
    fechas legibles, palabras clave literales) a Markdown, HTML y PDF (con fallback
    limpio si no hay librería de PDF instalada).
 3. Se integra con exporter.py sin romper export_tailored_cv.
+
+Matching híbrido de skills frente al puesto:
+  a) Capa normalizada / token-ngramas (manejo de mayúsculas, acentos, guiones,
+     singular/plural básico y n-gramas de palabras, evitando falsos positivos en
+     tokens muy cortos como 'go', 'r' o 'ai' dentro de otras palabras).
+  b) Capa semántica opcional (coseno entre embeddings de la skill y el texto del
+     puesto) cuando el paso anterior no da match directo. Acepta un embed_fn
+     inyectable para tests determinísticos sin internet.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import os
 import re
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from exporter import export_tailored_cv, os_get_output_dir
 from schemas import JobPosting, TailoredCV
 
 DEFAULT_ATS_OUTPUT_DIR = "./outputs/ats_cvs"
 
+# Umbral de similitud semántica (configurable por variable de entorno).
+DEFAULT_SIMILARITY_THRESHOLD = float(os.getenv("SKILL_MATCH_THRESHOLD", "0.58"))
+
+# Tokens muy cortos que solo se consideran match si aparecen como palabra completa
+# (evita falsos positivos como 'ai' dentro de 'mail' o 'go' dentro de 'google').
+_SHORT_TOKENS = {"ai", "ml", "nlp", "r", "go", "api", "ui", "ux"}
+
+# Sinónimos ligeros de dominio para la capa normalizada (sin inventar skills,
+# solo para normalizar formas abreviadas del puesto).
+_DOMAIN_ALIASES: Dict[str, str] = {
+    "ml": "machine learning",
+    "ai": "artificial intelligence",
+    "nlp": "natural language processing",
+    "dl": "deep learning",
+    "cv": "computer vision",
+}
+
+EmbeddingFunction = Callable[[Sequence[str]], List[List[float]]]
+
 
 # --------------------------------------------------------------------------- #
-# Mapa de categorías de skills (solo skills verificadas en MASTER_CV)
+# Normalización de texto (sin dependencias externas pesadas)
+# --------------------------------------------------------------------------- #
+def _strip_accents(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in nfkd if not unicodedata.combining(c))
+
+
+def _normalize_text(text: Optional[str]) -> str:
+    if text is None:
+        return ""
+    text = str(text).strip().lower()
+    text = _strip_accents(text)
+    text = re.sub(r"[^a-z0-9\s]", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def _tokens(text: str) -> List[str]:
+    return [t for t in _normalize_text(text).split(" ") if t]
+
+
+def _tokens_set(text: str) -> set:
+    return set(_tokens(text))
+
+
+def _word_ngrams(tokens: Sequence[str], n: int = 2) -> List[str]:
+    return [" ".join(tokens[i:i + n]) for i in range(len(tokens) - n + 1)]
+
+
+def _expand_aliases(token: str) -> List[str]:
+    """Devuelve el token y, si tiene alias conocido, su forma expandida."""
+    out = [token]
+    expanded = _DOMAIN_ALIASES.get(token)
+    if expanded and expanded not in out:
+        out.append(expanded)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Similitud coseno (para capa semántica)
+# --------------------------------------------------------------------------- #
+def _cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for x, y in zip(vec_a, vec_b):
+        dot += x * y
+        na += x * x
+        nb += y * y
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return dot / (math.sqrt(na) * math.sqrt(nb))
+
+
+# --------------------------------------------------------------------------- #
+# Embedding function por defecto (sin red si no está SentenceTransformer)
+# --------------------------------------------------------------------------- #
+class _LocalKeywordEmbeddingFunction:
+    """Embedding determinístico y ligero basado en palabras clave (sin red).
+
+    Útil como fallback cuando no hay SentenceTransformer disponible o para
+    entornos offline. Produce vectores normalizados sobre un vocabulario fijo.
+    """
+
+    VOCAB: Sequence[str] = (
+        "python", "pyspark", "machine learning", "ml", "artificial intelligence",
+        "ai", "nlp", "natural language processing", "deep learning", "dl",
+        "computer vision", "cv", "rag", "llmops", "mlops", "deep learning",
+        "speech-to-text", "whisper", "openai api", "beto", "xgboost", "docker",
+        "fastapi", "graph ml", "autoencoders", "isolation forest", "lof",
+        "model stacking", "cosine similarity", "topic modeling", "sentiment analysis",
+        "semantic similarity", "generative ai", "large language models",
+        "financial crime", "fraud prevention", "risk analytics", "anomaly detection",
+        "insurance analytics", "ai cybersecurity", "ai governance", "iso/iec 42001",
+        "azure", "bigquery", "mongodb", "aws", "sql", "google speech-to-text",
+        "spanish", "english",
+        "fraud", "fraude", "prevention", "prevencion", "risk", "riesgo",
+        "machine", "learning", "language", "processing", "intelligence",
+    )
+
+    def __init__(self, dim: Optional[int] = None):
+        self.dim = dim or len(self.VOCAB)
+        self._index = {w: i for i, w in enumerate(self.VOCAB)}
+
+    def __call__(self, input: Sequence[str]) -> List[List[float]]:
+        vectors: List[List[float]] = []
+        for text in input:
+            tokens = set(_normalize_text(text).split(" "))
+            # También considerar bigramas del vocabulario presentes en el texto
+            text_tokens = list(tokens)
+            bigrams = set(_word_ngrams(text_tokens, 2))
+            all_terms = tokens | bigrams
+            vec = [0.0] * self.dim
+            for term, idx in self._index.items():
+                term_tokens = _tokens(term)
+                if len(term_tokens) == 1:
+                    if term in all_terms:
+                        vec[idx] = 1.0
+                else:
+                    if term in all_terms:
+                        vec[idx] = 1.0
+            norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+            vectors.append([v / norm for v in vec])
+        return vectors
+
+
+_DEFAULT_EMBED_FN: Optional[EmbeddingFunction] = None
+
+
+def _get_default_embed_fn() -> EmbeddingFunction:
+    """Devuelve un embed_fn por defecto: SentenceTransformer si está disponible,
+    de lo contrario un stub local determinístico (sin red)."""
+    global _DEFAULT_EMBED_FN
+    if _DEFAULT_EMBED_FN is not None:
+        return _DEFAULT_EMBED_FN
+    try:
+        from sentence_transformers import SentenceTransformer  # type: ignore
+
+        model_name = os.getenv("EMBEDDING_MODEL_NAME", "all-MiniLM-L6-v2")
+        model = SentenceTransformer(model_name)
+
+        def _st_embed(input: Sequence[str]) -> List[List[float]]:
+            return model.encode(list(input), convert_to_numpy=True).tolist()  # type: ignore[attr-defined]
+
+        _DEFAULT_EMBED_FN = _st_embed
+    except Exception:
+        _DEFAULT_EMBED_FN = _LocalKeywordEmbeddingFunction()
+    return _DEFAULT_EMBED_FN
+
+
+# --------------------------------------------------------------------------- #
+# Capa 1: matching normalizado / token-ngramas
+# --------------------------------------------------------------------------- #
+def _direct_skill_match(
+    skill: str,
+    job_text_norm: str,
+    job_tokens: set,
+    job_ngrams: set,
+) -> bool:
+    """Coincidencia normalizada/ngrama de una skill contra el texto del puesto."""
+    skill_norm = _normalize_text(skill)
+    if not skill_norm:
+        return False
+
+    skill_tokens = _tokens(skill_norm)
+
+    # Una sola palabra: solo match si es token completo del puesto.
+    if len(skill_tokens) == 1:
+        tok = skill_tokens[0]
+        # Tokens muy cortos solo como palabra completa (no substring).
+        if len(tok) <= 2:
+            return tok in job_tokens
+        return tok in job_tokens
+
+    # Frase: coincidencia exacta de la frase normalizada.
+    if skill_norm in job_text_norm:
+        return True
+
+    # N-gramas de palabras de la skill presentes en el puesto.
+    for n in (2, 3):
+        for ng in _word_ngrams(skill_tokens, n):
+            if ng in job_ngrams:
+                return True
+
+    return False
+
+
+# --------------------------------------------------------------------------- #
+# Capa 2: matching semántico con embeddings
+# --------------------------------------------------------------------------- #
+def _semantic_skill_match(
+    skill: str,
+    job_texts: List[str],
+    embed_fn: EmbeddingFunction,
+    threshold: float,
+) -> Tuple[bool, float]:
+    """Similitud coseno entre la skill y el/los textos del puesto.
+
+    Devuelve (match_bool, mejor_score).
+    """
+    if not job_texts:
+        return False, 0.0
+
+    try:
+        skill_vec = embed_fn([skill])[0]
+        best_score = 0.0
+        for jt in job_texts:
+            if not jt or not jt.strip():
+                continue
+            job_vec = embed_fn([jt])[0]
+            score = _cosine_similarity(skill_vec, job_vec)
+            if score > best_score:
+                best_score = score
+        return best_score >= threshold, best_score
+    except Exception:
+        return False, 0.0
+
+
+# --------------------------------------------------------------------------- #
+# 1. Extracción de skills relativas al puesto (matching híbrido)
+# --------------------------------------------------------------------------- #
+def extract_role_skills(
+    tailored_cv: TailoredCV,
+    job: JobPosting,
+    master_cv: List[Dict[str, Any]],
+    embed_fn: Optional[EmbeddingFunction] = None,
+    similarity_threshold: Optional[float] = None,
+    use_semantic: bool = True,
+) -> Dict[str, Any]:
+    """Construye la lista de skills relevantes para el puesto.
+
+    Solo incluye skills que existan explícitamente en MASTER_CV (nunca alucina).
+    Para cada skill devuelve:
+        skill, matched_in_job, source_block_ids, category,
+        match_reason (opcional), similarity_score (opcional).
+
+    detected_gaps del TailoredCV se mantienen por separado.
+
+    Parámetros:
+        embed_fn: función de embeddings inyectable (determinística en tests).
+        similarity_threshold: umbral de similitud semántica (default env
+            SKILL_MATCH_THRESHOLD o 0.58).
+        use_semantic: si se intenta la capa semántica cuando la normalizada falla.
+    """
+    if similarity_threshold is None:
+        similarity_threshold = DEFAULT_SIMILARITY_THRESHOLD
+
+    # Indexar skills de MASTER_CV por bloque para trazabilidad.
+    master_skill_to_blocks: Dict[str, List[str]] = {}
+    for block in master_cv:
+        bid = str(block.get("id", ""))
+        for s in block.get("skills", []):
+            key = _normalize_text(s)
+            master_skill_to_blocks.setdefault(key, []).append(bid)
+
+    # Texto(s) de referencia del puesto.
+    job_parts = [
+        str(job.title or ""),
+        str(job.company or ""),
+        str(job.description or ""),
+    ] + [str(r) for r in (job.requirements or [])]
+    job_text = " ".join(job_parts)
+    job_text_norm = _normalize_text(job_text)
+    job_tokens = _tokens_set(job_text_norm)
+    job_tokens_list = _tokens(job_text_norm)
+    job_ngrams = set(_word_ngrams(job_tokens_list, 2)) | set(
+        _word_ngrams(job_tokens_list, 3)
+    )
+
+    # Embed function para capa semántica.
+    ef = embed_fn if embed_fn is not None else _get_default_embed_fn()
+
+    role_skills: List[Dict[str, Any]] = []
+    seen_skills: set = set()
+
+    def _evaluate_skill(skill: str) -> Optional[Dict[str, Any]]:
+        key = _normalize_text(skill)
+        if not key or key in seen_skills:
+            return None
+        if key not in master_skill_to_blocks:
+            # Skill no respaldada en MASTER_CV: se omite (no se inventa).
+            return None
+        seen_skills.add(key)
+
+        matched_in_job = False
+        match_reason = "none"
+        similarity_score: Optional[float] = None
+
+        # Capa 1: normalizado / n-gramas.
+        direct = _direct_skill_match(skill, job_text_norm, job_tokens, job_ngrams)
+        if direct:
+            matched_in_job = True
+            match_reason = "direct"
+
+        # Capa 2: semántica (solo si no hubo match directo y está habilitada).
+        if not matched_in_job and use_semantic:
+            sem_match, sem_score = _semantic_skill_match(
+                skill, job_parts, ef, similarity_threshold
+            )
+            if sem_match:
+                matched_in_job = True
+                match_reason = "semantic"
+                similarity_score = sem_score
+            elif sem_score is not None:
+                similarity_score = sem_score
+
+        return {
+            "skill": skill,
+            "matched_in_job": bool(matched_in_job),
+            "source_block_ids": list(dict.fromkeys(master_skill_to_blocks[key])),
+            "category": _skill_category(skill),
+            "match_reason": match_reason,
+            "similarity_score": similarity_score,
+        }
+
+    # Priorizar las highlighted_skills del TailoredCV.
+    for skill in tailored_cv.highlighted_skills:
+        res = _evaluate_skill(skill)
+        if res is not None:
+            role_skills.append(res)
+
+    # detected_gaps se deja por separado (no se convierten en skills).
+    detected_gaps = list(tailored_cv.detected_gaps or [])
+
+    matched_count = sum(1 for s in role_skills if s["matched_in_job"])
+
+    return {
+        "role_skills": role_skills,
+        "detected_gaps": detected_gaps,
+        "total_skills": len(role_skills),
+        "matched_skills_count": matched_count,
+        "unmatched_skills_count": len(role_skills) - matched_count,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Mapa de categorías (mantenido del módulo original)
 # --------------------------------------------------------------------------- #
 _SKILL_CATEGORY_MAP: Dict[str, str] = {
     # --- technical_ai ---
@@ -84,81 +433,8 @@ _SKILL_CATEGORY_MAP: Dict[str, str] = {
 _DEFAULT_CATEGORY = "technical_ai"
 
 
-def _normalize_skill(skill: str) -> str:
-    return re.sub(r"\s+", " ", skill.strip().lower())
-
-
 def _skill_category(skill: str) -> str:
-    return _SKILL_CATEGORY_MAP.get(_normalize_skill(skill), _DEFAULT_CATEGORY)
-
-
-# --------------------------------------------------------------------------- #
-# 1. Extracción de skills relativas al puesto
-# --------------------------------------------------------------------------- #
-def extract_role_skills(
-    tailored_cv: TailoredCV,
-    job: JobPosting,
-    master_cv: List[Dict[str, Any]],
-) -> Dict[str, Any]:
-    """Construye la lista de skills relevantes para el puesto.
-
-    Solo incluye skills que existan explícitamente en MASTER_CV (nunca alucina).
-    Para cada skill devuelve:
-        skill, matched_in_job, source_block_ids, category.
-
-    detected_gaps del TailoredCV se mantienen por separado.
-    """
-    # Indexar skills de MASTER_CV por bloque para trazabilidad.
-    master_skill_to_blocks: Dict[str, List[str]] = {}
-    for block in master_cv:
-        bid = str(block.get("id", ""))
-        for s in block.get("skills", []):
-            key = _normalize_skill(s)
-            master_skill_to_blocks.setdefault(key, []).append(bid)
-
-    # Texto del puesto para detección de coincidencia.
-    job_text_parts = [
-        str(job.title or ""),
-        str(job.company or ""),
-        str(job.description or ""),
-        " ".join(job.requirements or []),
-    ]
-    job_text = " ".join(job_text_parts).lower()
-
-    role_skills: List[Dict[str, Any]] = []
-    seen_skills: set = set()
-
-    # Priorizar las highlighted_skills del TailoredCV.
-    for skill in tailored_cv.highlighted_skills:
-        key = _normalize_skill(skill)
-        if not key or key in seen_skills:
-            continue
-        if key not in master_skill_to_blocks:
-            # Skill no respaldada en MASTER_CV: se omite (no se inventa).
-            continue
-        seen_skills.add(key)
-        matched_in_job = key in job_text
-        role_skills.append(
-            {
-                "skill": skill,
-                "matched_in_job": bool(matched_in_job),
-                "source_block_ids": list(dict.fromkeys(master_skill_to_blocks[key])),
-                "category": _skill_category(skill),
-            }
-        )
-
-    # detected_gaps se deja por separado (no se convierten en skills).
-    detected_gaps = list(tailored_cv.detected_gaps or [])
-
-    matched_count = sum(1 for s in role_skills if s["matched_in_job"])
-
-    return {
-        "role_skills": role_skills,
-        "detected_gaps": detected_gaps,
-        "total_skills": len(role_skills),
-        "matched_skills_count": matched_count,
-        "unmatched_skills_count": len(role_skills) - matched_count,
-    }
+    return _SKILL_CATEGORY_MAP.get(_normalize_text(skill), _DEFAULT_CATEGORY)
 
 
 # --------------------------------------------------------------------------- #
@@ -203,11 +479,10 @@ def render_ats_markdown(
     lines.append("")
     lines.append("## Core Skills for Role")
     if role_skills:
-        # Agrupar por categoría para lectura ATS limpia.
         by_category: Dict[str, List[str]] = {}
         for rs in role_skills:
             cat = rs["category"]
-            by_category.setdefault(cat, []).append(rs["skill"])
+            by_category.setdefault(cat, []).append(rs)
         for cat in ("technical_ai", "domain_risk", "tools_cloud", "language"):
             skills_in_cat = by_category.get(cat, [])
             if skills_in_cat:
@@ -217,11 +492,12 @@ def render_ats_markdown(
                     "tools_cloud": "Tools & Cloud",
                     "language": "Languages",
                 }[cat]
-                matched = [s for s in role_skills if s["category"] == cat and s["matched_in_job"]]
                 lines.append(f"### {cat_label}")
                 for s in skills_in_cat:
-                    marker = "✓" if any(rs["skill"] == s and rs["matched_in_job"] for rs in role_skills) else ""
-                    lines.append(f"- {s}{f' [{marker}]' if marker else ''}")
+                    marker = "✓" if s.get("matched_in_job") else ""
+                    reason = s.get("match_reason")
+                    tag = f" [{reason}]" if reason and reason != "direct" else ""
+                    lines.append(f"- {s['skill']}{marker}{tag}")
                 lines.append("")
     else:
         lines.append("_No se identificaron skills respaldadas por el MASTER_CV para este puesto._")
@@ -283,7 +559,8 @@ def render_ats_html(
             continue
         lis = "".join(
             f"<li>{_sanitize_for_ats(rs['skill'])}"
-            + (f' <span class="matched">✓ match</span>' if rs["matched_in_job"] else "")
+            + (f' <span class="matched">✓ match</span>' if rs.get("matched_in_job") else "")
+            + (f' <span class="reason">[{rs.get("match_reason")}]</span>' if rs.get("match_reason") and rs.get("match_reason") not in ("direct",) else "")
             + "</li>"
             for rs in items
         )
@@ -331,6 +608,7 @@ def render_ats_html(
   .meta {{ color: #555; font-size: 13px; }}
   .skills li {{ margin-bottom: 2px; }}
   .matched {{ color: #0a7a0a; font-size: 12px; }}
+  .reason {{ color: #6a6a6a; font-size: 11px; }}
   .experience-item {{ margin-bottom: 16px; }}
   .period {{ color: #666; font-style: italic; }}
   .source-ids {{ color: #888; font-size: 11px; }}
@@ -374,14 +652,12 @@ def render_ats_pdf(
     """Intenta renderizar a PDF usando reportlab (si está disponible).
 
     Si reportlab no está instalado, devuelve None y no falla el flujo.
-    Se puede ampliar para usar weasyprint sobre el HTML si se prefiere.
     """
     try:
         from reportlab.lib.pagesizes import A4  # type: ignore
         from reportlab.lib.units import mm  # type: ignore
         from reportlab.pdfgen import canvas  # type: ignore
     except Exception:
-        # Fallback limpio: sin librería de PDF instalada, no se genera PDF.
         return None
 
     role_skills = role_skills_result.get("role_skills", [])
@@ -427,9 +703,10 @@ def render_ats_pdf(
     draw_line("Core Skills for Role", size=12, dy=5 * mm, bold=True)
     if role_skills:
         for rs in role_skills:
-            mark = " [match]" if rs["matched_in_job"] else ""
+            mark = " [match]" if rs.get("matched_in_job") else ""
+            reason = f" ({rs.get('match_reason')})" if rs.get("match_reason") and rs.get("match_reason") not in ("direct",) else ""
             draw_line(
-                f"• {rs['skill']} ({rs['category']}){mark}",
+                f"• {rs['skill']} ({rs.get('category')}){mark}{reason}",
                 size=10,
                 dy=4.2 * mm,
             )
@@ -556,4 +833,6 @@ __all__ = [
     "render_ats_pdf",
     "export_ats_cv",
     "DEFAULT_ATS_OUTPUT_DIR",
+    "_cosine_similarity",
+    "_normalize_text",
 ]
